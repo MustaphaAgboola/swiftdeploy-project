@@ -1,0 +1,85 @@
+user  nginx;
+worker_processes  auto;
+
+error_log  /var/log/nginx/error.log warn;
+pid        /var/run/nginx.pid;
+
+events {
+    worker_connections 1024;
+}
+
+http {
+    include       /etc/nginx/mime.types;
+    default_type  application/json;
+
+    # ── access log format ────────────────────────────────────────────────────
+    log_format swiftdeploy '$time_iso8601 | $status | ${request_time}s | $upstream_addr | $request';
+    access_log /var/log/nginx/access.log swiftdeploy;
+
+    # ── upstream ─────────────────────────────────────────────────────────────
+    upstream app_backend {
+        server swiftdeploy-app:{{ services.port }};
+        keepalive 32;
+    }
+
+    # ── custom JSON error pages ───────────────────────────────────────────────
+    map $status $error_message {
+        502  "Bad Gateway — upstream service unavailable";
+        503  "Service Unavailable — upstream is down or overloaded";
+        504  "Gateway Timeout — upstream did not respond in time";
+    }
+
+    server {
+        listen {{ nginx.port }};
+        server_name _;
+
+        # ── timeouts from manifest ───────────────────────────────────────────
+        proxy_connect_timeout {{ nginx.proxy_timeout }}s;
+        proxy_send_timeout    {{ nginx.proxy_timeout }}s;
+        proxy_read_timeout    {{ nginx.proxy_timeout }}s;
+        send_timeout          {{ nginx.proxy_timeout }}s;
+
+        # ── default proxy settings ───────────────────────────────────────────
+        proxy_http_version    1.1;
+        proxy_set_header      Host              $host;
+        proxy_set_header      X-Real-IP         $remote_addr;
+        proxy_set_header      X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header      Connection        "";
+
+        # ── swiftdeploy identity header ──────────────────────────────────────
+        add_header X-Deployed-By swiftdeploy always;
+
+        # ── forward X-Mode from upstream ─────────────────────────────────────
+        proxy_pass_header X-Mode;
+
+        # ── JSON error bodies for 502 / 503 / 504 ────────────────────────────
+        proxy_intercept_errors on;
+
+        error_page 502 = @error_502;
+        error_page 503 = @error_503;
+        error_page 504 = @error_504;
+
+        location @error_502 {
+            default_type application/json;
+            add_header X-Deployed-By swiftdeploy always;
+            return 502 '{"error":"Bad Gateway — upstream service unavailable","code":502,"service":"swiftdeploy-app","contact":"{{ contact }}"}';
+        }
+
+        location @error_503 {
+            default_type application/json;
+            add_header X-Deployed-By swiftdeploy always;
+            return 503 '{"error":"Service Unavailable — upstream is down or overloaded","code":503,"service":"swiftdeploy-app","contact":"{{ contact }}"}';
+        }
+
+        location @error_504 {
+            default_type application/json;
+            add_header X-Deployed-By swiftdeploy always;
+            return 504 '{"error":"Gateway Timeout — upstream did not respond in time","code":504,"service":"swiftdeploy-app","contact":"{{ contact }}"}';
+        }
+
+        # ── main proxy pass ──────────────────────────────────────────────────
+        location / {
+            proxy_pass http://app_backend;
+        }
+    }
+}

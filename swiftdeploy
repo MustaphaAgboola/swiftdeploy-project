@@ -1,0 +1,358 @@
+#!/usr/bin/env python3
+"""
+swiftdeploy — declarative deployment CLI
+Usage: ./swiftdeploy <init|validate|deploy|promote|teardown> [options]
+"""
+
+import sys
+import os
+import time
+import subprocess
+import argparse
+import socket
+import json
+import urllib.request
+import urllib.error
+
+import yaml
+from jinja2 import Environment, FileSystemLoader
+
+# ── paths ─────────────────────────────────────────────────────────────────────
+ROOT          = os.path.dirname(os.path.abspath(__file__))
+MANIFEST      = os.path.join(ROOT, "manifest.yaml")
+TEMPLATES_DIR = os.path.join(ROOT, "templates")
+COMPOSE_OUT   = os.path.join(ROOT, "docker-compose.yml")
+NGINX_OUT     = os.path.join(ROOT, "nginx.conf")
+
+# ── colour helpers ─────────────────────────────────────────────────────────────
+GREEN  = "\033[32m"
+RED    = "\033[31m"
+YELLOW = "\033[33m"
+CYAN   = "\033[36m"
+BOLD   = "\033[1m"
+RESET  = "\033[0m"
+
+def ok(msg):    print(f"  {GREEN}[PASS]{RESET}  {msg}")
+def fail(msg):  print(f"  {RED}[FAIL]{RESET}  {msg}")
+def info(msg):  print(f"  {CYAN}  ›  {RESET} {msg}")
+def warn(msg):  print(f"  {YELLOW}[WARN]{RESET}  {msg}")
+def header(msg): print(f"\n{BOLD}{msg}{RESET}")
+
+
+# ── manifest loader ────────────────────────────────────────────────────────────
+def load_manifest():
+    with open(MANIFEST) as f:
+        return yaml.safe_load(f)
+
+
+def save_manifest(data):
+    with open(MANIFEST, "w") as f:
+        yaml.dump(data, f, default_flow_style=False, sort_keys=False)
+
+
+# ── template renderer ──────────────────────────────────────────────────────────
+def render_templates(ctx):
+    env = Environment(loader=FileSystemLoader(TEMPLATES_DIR), keep_trailing_newline=True)
+
+    compose = env.get_template("docker-compose.yml.j2").render(**ctx)
+    with open(COMPOSE_OUT, "w") as f:
+        f.write(compose)
+
+    nginx = env.get_template("nginx.conf.j2").render(**ctx)
+    with open(NGINX_OUT, "w") as f:
+        f.write(nginx)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# SUBCOMMAND: init
+# ══════════════════════════════════════════════════════════════════════════════
+def cmd_init(_args):
+    header("swiftdeploy init")
+    info("Parsing manifest.yaml …")
+    ctx = load_manifest()
+    info("Rendering templates …")
+    render_templates(ctx)
+    ok("Generated docker-compose.yml")
+    ok("Generated nginx.conf")
+    info("Run  ./swiftdeploy validate  to verify before deploying.")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# SUBCOMMAND: validate
+# ══════════════════════════════════════════════════════════════════════════════
+def cmd_validate(_args):
+    header("swiftdeploy validate — pre-flight checks")
+    results = []
+
+    # ── check 1: manifest exists and is valid YAML ────────────────────────────
+    label = "manifest.yaml exists and is valid YAML"
+    try:
+        ctx = load_manifest()
+        results.append((label, True, None))
+    except FileNotFoundError:
+        results.append((label, False, "manifest.yaml not found"))
+        _print_results(results)
+        sys.exit(1)
+    except yaml.YAMLError as e:
+        results.append((label, False, str(e)))
+        _print_results(results)
+        sys.exit(1)
+
+    # ── check 2: required fields present and non-empty ────────────────────────
+    label = "All required fields present and non-empty"
+    required = {
+        "services.image":      ctx.get("services", {}).get("image"),
+        "services.port":       ctx.get("services", {}).get("port"),
+        "nginx.image":         ctx.get("nginx", {}).get("image"),
+        "nginx.port":          ctx.get("nginx", {}).get("port"),
+        "network.name":        ctx.get("network", {}).get("name"),
+        "network.driver_type": ctx.get("network", {}).get("driver_type"),
+    }
+    missing = [k for k, v in required.items() if not v]
+    if missing:
+        results.append((label, False, f"Missing: {', '.join(missing)}"))
+    else:
+        results.append((label, True, None))
+
+    # ── check 3: Docker image exists locally ─────────────────────────────────
+    image = ctx.get("services", {}).get("image", "")
+    label = f"Docker image '{image}' exists locally"
+    try:
+        r = subprocess.run(
+            ["docker", "image", "inspect", image],
+            capture_output=True, text=True
+        )
+        if r.returncode == 0:
+            results.append((label, True, None))
+        else:
+            results.append((label, False, f"Image not found — run: docker pull {image}"))
+    except FileNotFoundError:
+        results.append((label, False, "docker not found in PATH"))
+
+    # ── check 4: nginx port not already bound ────────────────────────────────
+    nginx_port = ctx.get("nginx", {}).get("port", 8080)
+    label = f"Nginx port {nginx_port} is free on host"
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(1)
+        in_use = s.connect_ex(("127.0.0.1", int(nginx_port))) == 0
+    if in_use:
+        results.append((label, False, f"Port {nginx_port} is already bound"))
+    else:
+        results.append((label, True, None))
+
+    # ── check 5: nginx.conf syntax valid ─────────────────────────────────────
+    label = "nginx.conf is syntactically valid"
+    if not os.path.exists(NGINX_OUT):
+        results.append((label, False, "nginx.conf not found — run init first"))
+    else:
+        try:
+            r = subprocess.run(
+                [
+                    "docker", "run", "--rm",
+                    "-v", f"{NGINX_OUT}:/etc/nginx/nginx.conf:ro",
+                    "nginx:latest", "nginx", "-t"
+                ],
+                capture_output=True, text=True
+            )
+            if r.returncode == 0:
+                results.append((label, True, None))
+            else:
+                results.append((label, False, r.stderr.strip()))
+        except FileNotFoundError:
+            results.append((label, False, "docker not found in PATH"))
+
+    _print_results(results)
+
+    if any(not passed for _, passed, _ in results):
+        sys.exit(1)
+
+
+def _print_results(results):
+    print()
+    for label, passed, detail in results:
+        if passed:
+            ok(label)
+        else:
+            fail(label)
+            if detail:
+                print(f"           {RED}{detail}{RESET}")
+    passed_count = sum(1 for _, p, _ in results if p)
+    total = len(results)
+    print(f"\n  {'✓' if passed_count == total else '✗'}  {passed_count}/{total} checks passed\n")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# SUBCOMMAND: deploy
+# ══════════════════════════════════════════════════════════════════════════════
+def cmd_deploy(_args):
+    header("swiftdeploy deploy")
+
+    # init first
+    info("Running init …")
+    ctx = load_manifest()
+    render_templates(ctx)
+    ok("Templates rendered")
+
+    # bring the stack up
+    info("Starting stack (docker compose up -d) …")
+    r = subprocess.run(
+        ["docker", "compose", "-f", COMPOSE_OUT, "up", "-d", "--remove-orphans"],
+        cwd=ROOT
+    )
+    if r.returncode != 0:
+        fail("docker compose up failed")
+        sys.exit(1)
+    ok("Stack started")
+
+    # poll /healthz through nginx
+    nginx_port = ctx["nginx"]["port"]
+    url = f"http://localhost:{nginx_port}/healthz"
+    info(f"Polling {url} (timeout 60s) …")
+
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=3) as resp:
+                body = json.loads(resp.read())
+                if body.get("status") == "ok":
+                    ok(f"Health check passed — uptime {body.get('uptime_seconds')}s, mode: {body.get('mode')}")
+                    info("Stack is live. ✓")
+                    return
+        except Exception:
+            pass
+        time.sleep(2)
+
+    fail("Health check did not pass within 60s")
+    info("Run  docker compose logs  to investigate.")
+    sys.exit(1)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# SUBCOMMAND: promote
+# ══════════════════════════════════════════════════════════════════════════════
+def cmd_promote(args):
+    target = args.target
+    if target not in ("canary", "stable"):
+        print(f"{RED}Usage: ./swiftdeploy promote [canary|stable]{RESET}")
+        sys.exit(1)
+
+    header(f"swiftdeploy promote → {target}")
+
+    # patch manifest in-place
+    ctx = load_manifest()
+    current = ctx["services"]["mode"]
+    if current == target:
+        warn(f"Already in {target} mode — nothing to do.")
+        return
+
+    info(f"Updating manifest: mode {current} → {target} …")
+    ctx["services"]["mode"] = target
+    save_manifest(ctx)
+    ok("manifest.yaml updated")
+
+    # re-render compose only
+    info("Re-rendering docker-compose.yml …")
+    render_templates(ctx)
+    ok("docker-compose.yml regenerated")
+
+    # restart app service only (not nginx)
+    info("Restarting app service …")
+    r = subprocess.run(
+        ["docker", "compose", "-f", COMPOSE_OUT, "up", "-d", "--no-deps", "--force-recreate", "app"],
+        cwd=ROOT
+    )
+    if r.returncode != 0:
+        fail("Service restart failed")
+        sys.exit(1)
+    ok("App container restarted")
+
+    # confirm new mode via /healthz
+    nginx_port = ctx["nginx"]["port"]
+    url = f"http://localhost:{nginx_port}/healthz"
+    info(f"Confirming new mode via {url} …")
+
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=3) as resp:
+                body = json.loads(resp.read())
+                actual_mode = body.get("mode")
+                if actual_mode == target:
+                    ok(f"Mode confirmed: {actual_mode} ✓")
+                    return
+                else:
+                    info(f"  reported mode: {actual_mode} — waiting …")
+        except Exception:
+            pass
+        time.sleep(2)
+
+    fail(f"Mode did not switch to {target} within 30s")
+    sys.exit(1)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# SUBCOMMAND: teardown
+# ══════════════════════════════════════════════════════════════════════════════
+def cmd_teardown(args):
+    header("swiftdeploy teardown")
+
+    if not os.path.exists(COMPOSE_OUT):
+        warn("docker-compose.yml not found — nothing to bring down.")
+    else:
+        info("Stopping and removing containers, networks, volumes …")
+        r = subprocess.run(
+            ["docker", "compose", "-f", COMPOSE_OUT, "down", "-v", "--remove-orphans"],
+            cwd=ROOT
+        )
+        if r.returncode != 0:
+            fail("docker compose down returned non-zero")
+            sys.exit(1)
+        ok("Stack torn down")
+
+    if args.clean:
+        info("--clean: removing generated config files …")
+        for path in (COMPOSE_OUT, NGINX_OUT):
+            if os.path.exists(path):
+                os.remove(path)
+                ok(f"Deleted {os.path.basename(path)}")
+            else:
+                warn(f"{os.path.basename(path)} not found, skipping")
+
+    info("Done.")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# ENTRYPOINT
+# ══════════════════════════════════════════════════════════════════════════════
+def main():
+    parser = argparse.ArgumentParser(
+        prog="swiftdeploy",
+        description="Declarative deployment CLI — manifest is the single source of truth",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("init",     help="Generate nginx.conf + docker-compose.yml from manifest")
+    sub.add_parser("validate", help="Run 5 pre-flight checks against the manifest and environment")
+
+    sub.add_parser("deploy",   help="Init, start the stack, and wait for health checks")
+
+    p_promote = sub.add_parser("promote", help="Switch deployment mode (canary|stable)")
+    p_promote.add_argument("target", choices=["canary", "stable"])
+
+    p_teardown = sub.add_parser("teardown", help="Remove all containers, networks, and volumes")
+    p_teardown.add_argument("--clean", action="store_true", help="Also delete generated config files")
+
+    args = parser.parse_args()
+
+    dispatch = {
+        "init":     cmd_init,
+        "validate": cmd_validate,
+        "deploy":   cmd_deploy,
+        "promote":  cmd_promote,
+        "teardown": cmd_teardown,
+    }
+    dispatch[args.command](args)
+
+
+if __name__ == "__main__":
+    main()
