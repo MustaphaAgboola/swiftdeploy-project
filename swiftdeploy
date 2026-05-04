@@ -150,6 +150,7 @@ def cmd_validate(_args):
                 [
                     "docker", "run", "--rm",
                     "-v", f"{NGINX_OUT}:/etc/nginx/nginx.conf:ro",
+                    "--add-host", "swiftdeploy-app:127.0.0.1",
                     "nginx:latest", "nginx", "-t"
                 ],
                 capture_output=True, text=True
