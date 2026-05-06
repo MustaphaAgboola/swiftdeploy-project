@@ -46,6 +46,20 @@ services:
     depends_on:
       app:
         condition: service_healthy
+      
+  opa:
+    image: openpolicyagent/opa:latest
+    container_name: swiftdeploy-opa
+    command: ["run", "--server", "--addr", "0.0.0.0:8181", "/policies"]
+    volumes:
+      - ./policies:/policies:ro
+    ports:
+      - "8181:8181"    # temporary — for local testing
+    expose:
+      - "8181"
+    networks:
+      - {{ network.name }}
+    restart: {{ services.restart_policy }}
 
 networks:
   {{ network.name }}:

@@ -7,14 +7,13 @@ Usage: ./swiftdeploy <init|validate|deploy|promote|teardown> [options]
 import sys
 import os
 import time
+import shutil
 import subprocess
 import argparse
 import socket
 import json
 import urllib.request
 import urllib.error
-import shutil
-
 
 import yaml
 from jinja2 import Environment, FileSystemLoader
@@ -25,6 +24,7 @@ MANIFEST      = os.path.join(ROOT, "manifest.yaml")
 TEMPLATES_DIR = os.path.join(ROOT, "templates")
 COMPOSE_OUT   = os.path.join(ROOT, "docker-compose.yml")
 NGINX_OUT     = os.path.join(ROOT, "nginx.conf")
+OPA_URL       = "http://localhost:8181"
 
 # ── colour helpers ─────────────────────────────────────────────────────────────
 GREEN  = "\033[32m"
@@ -34,59 +34,11 @@ CYAN   = "\033[36m"
 BOLD   = "\033[1m"
 RESET  = "\033[0m"
 
-def ok(msg):    print(f"  {GREEN}[PASS]{RESET}  {msg}")
-def fail(msg):  print(f"  {RED}[FAIL]{RESET}  {msg}")
-def info(msg):  print(f"  {CYAN}  ›  {RESET} {msg}")
-def warn(msg):  print(f"  {YELLOW}[WARN]{RESET}  {msg}")
+def ok(msg):     print(f"  {GREEN}[PASS]{RESET}  {msg}")
+def fail(msg):   print(f"  {RED}[FAIL]{RESET}  {msg}")
+def info(msg):   print(f"  {CYAN}  ›  {RESET} {msg}")
+def warn(msg):   print(f"  {YELLOW}[WARN]{RESET}  {msg}")
 def header(msg): print(f"\n{BOLD}{msg}{RESET}")
-
-
-disk = shutil.disk_usage("/")
-disk_free_gb = disk.free / (1024 ** 3)   # convert bytes to GB
-
-cpu_load = os.getloadavg()[0]             # 1-minute average
-
-
-def query_opa(package, input_data):
-    """Send input to OPA and return the deny list. Returns None if OPA is unreachable."""
-    url = f"http://localhost:8181/v1/data/{package}"
-    payload = json.dumps({"input": input_data}).encode()
-    req = urllib.request.Request(
-        url,
-        data=payload,
-        headers={"Content-Type": "application/json"},
-        method="POST"
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            result = json.loads(resp.read())
-            return result.get("result", {}).get("deny", [])
-    except urllib.error.URLError:
-        return None   # OPA unreachable
-
-def pre_deploy_check():
-    header("Pre-deploy policy check")
-    disk = shutil.disk_usage("/")
-    disk_free_gb = round(disk.free / (1024 ** 3), 2)
-    cpu_load = round(os.getloadavg()[0], 2)
-
-    info(f"Disk free: {disk_free_gb}GB  |  CPU load: {cpu_load}")
-
-    denials = query_opa("infrastructure", {
-        "disk_free_gb": disk_free_gb,
-        "cpu_load": cpu_load,
-    })
-
-    if denials is None:
-        warn("OPA unreachable — policy check skipped")
-        return
-
-    if denials:
-        for reason in denials:
-            fail(f"Policy violation: {reason}")
-        sys.exit(1)
-
-    ok("All infrastructure policies passed")
 
 
 # ── manifest loader ────────────────────────────────────────────────────────────
@@ -114,6 +66,151 @@ def render_templates(ctx):
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+# OPA helpers
+# ══════════════════════════════════════════════════════════════════════════════
+def query_opa(package, input_data):
+    """Send input to OPA and return the deny list. Returns None if OPA is unreachable."""
+    url = f"{OPA_URL}/v1/data/{package}"
+    payload = json.dumps({"input": input_data}).encode()
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST"
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            result = json.loads(resp.read())
+            return result.get("result", {}).get("deny", [])
+    except urllib.error.URLError:
+        return None   # OPA unreachable
+    except Exception as e:
+        warn(f"OPA query error: {e}")
+        return None
+
+
+def pre_deploy_check():
+    header("Pre-deploy policy check")
+    disk = shutil.disk_usage("/")
+    disk_free_gb = round(disk.free / (1024 ** 3), 2)
+    cpu_load = round(os.getloadavg()[0], 2)
+
+    info(f"Disk free: {disk_free_gb}GB  |  CPU load: {cpu_load}")
+
+    denials = query_opa("infrastructure", {
+        "disk_free_gb": disk_free_gb,
+        "cpu_load":     cpu_load,
+    })
+
+    if denials is None:
+        warn("OPA unreachable — policy check skipped")
+        return
+
+    if denials:
+        for reason in denials:
+            fail(f"Policy violation: {reason}")
+        sys.exit(1)
+
+    ok("All infrastructure policies passed")
+
+
+def scrape_metrics():
+    """Scrape /metrics via docker exec and return raw Prometheus text."""
+    try:
+        r = subprocess.run(
+            ["docker", "exec", "swiftdeploy-app", "python", "-c",
+             "import urllib.request; r = urllib.request.urlopen('http://localhost:3000/metrics'); print(r.read().decode())"],
+            capture_output=True, text=True, timeout=10
+        )
+        if r.returncode != 0:
+            return None
+        return r.stdout
+    except Exception:
+        return None
+
+
+def parse_metrics(raw):
+    """Parse Prometheus text and return (error_rate_pct, p99_latency_ms)."""
+    total   = 0.0
+    errors  = 0.0
+    buckets = {}
+
+    for line in raw.splitlines():
+        if line.startswith("#"):
+            continue
+
+        if line.startswith("http_requests_total{"):
+            try:
+                labels = line.split("{")[1].split("}")[0]
+                value  = float(line.split("} ")[1])
+                total += value
+                for part in labels.split(","):
+                    if part.startswith("status_code="):
+                        code = part.split("=")[1].strip('"')
+                        if code.startswith("5"):
+                            errors += value
+            except Exception:
+                continue
+
+        if "http_request_duration_seconds_bucket{" in line:
+            try:
+                labels = line.split("{")[1].split("}")[0]
+                value  = float(line.split("} ")[1])
+                for part in labels.split(","):
+                    if part.startswith("le="):
+                        le = part.split("=")[1].strip('"')
+                        buckets[le] = buckets.get(le, 0) + value
+            except Exception:
+                continue
+
+    error_rate = round((errors / total * 100) if total > 0 else 0.0, 2)
+
+    # p99: smallest bucket where cumulative count >= 99% of total
+    p99_ms = 0.0
+    if buckets and total > 0:
+        target   = total * 0.99
+        standard = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0]
+        for le_f in standard:
+            count = buckets.get(str(le_f), 0)
+            if count >= target:
+                p99_ms = round(le_f * 1000, 1)
+                break
+        else:
+            p99_ms = 10000.0
+
+    return error_rate, p99_ms
+
+
+def pre_promote_check(nginx_port):
+    header("Pre-promote canary safety check")
+
+    info("Scraping /metrics …")
+    raw = scrape_metrics()
+    if raw is None:
+        warn("Could not scrape metrics — policy check skipped")
+        return
+
+    error_rate, p99_ms = parse_metrics(raw)
+    info(f"Error rate: {error_rate}%  |  P99 latency: {p99_ms}ms")
+
+    denials = query_opa("canary", {
+        "error_rate_pct": error_rate,
+        "p99_latency_ms": p99_ms,
+    })
+
+    if denials is None:
+        warn("OPA unreachable — policy check skipped")
+        return
+
+    if denials:
+        for reason in denials:
+            fail(f"Policy violation: {reason}")
+        sys.exit(1)
+
+    ok("All canary policies passed")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 # SUBCOMMAND: init
 # ══════════════════════════════════════════════════════════════════════════════
 def cmd_init(_args):
@@ -134,7 +231,6 @@ def cmd_validate(_args):
     header("swiftdeploy validate — pre-flight checks")
     results = []
 
-    # ── check 1: manifest exists and is valid YAML ────────────────────────────
     label = "manifest.yaml exists and is valid YAML"
     try:
         ctx = load_manifest()
@@ -148,7 +244,6 @@ def cmd_validate(_args):
         _print_results(results)
         sys.exit(1)
 
-    # ── check 2: required fields present and non-empty ────────────────────────
     label = "All required fields present and non-empty"
     required = {
         "services.image":      ctx.get("services", {}).get("image"),
@@ -164,7 +259,6 @@ def cmd_validate(_args):
     else:
         results.append((label, True, None))
 
-    # ── check 3: Docker image exists locally ─────────────────────────────────
     image = ctx.get("services", {}).get("image", "")
     label = f"Docker image '{image}' exists locally"
     try:
@@ -175,11 +269,10 @@ def cmd_validate(_args):
         if r.returncode == 0:
             results.append((label, True, None))
         else:
-            results.append((label, False, f"Image not found — run: docker pull {image}"))
+            results.append((label, False, f"Image not found — run: docker build -t {image} ."))
     except FileNotFoundError:
         results.append((label, False, "docker not found in PATH"))
 
-    # ── check 4: nginx port not already bound ────────────────────────────────
     nginx_port = ctx.get("nginx", {}).get("port", 8080)
     label = f"Nginx port {nginx_port} is free on host"
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -190,7 +283,6 @@ def cmd_validate(_args):
     else:
         results.append((label, True, None))
 
-    # ── check 5: nginx.conf syntax valid ─────────────────────────────────────
     label = "nginx.conf is syntactically valid"
     if not os.path.exists(NGINX_OUT):
         results.append((label, False, "nginx.conf not found — run init first"))
@@ -238,17 +330,13 @@ def _print_results(results):
 def cmd_deploy(_args):
     header("swiftdeploy deploy")
 
-    # init first
     info("Running init …")
     ctx = load_manifest()
     render_templates(ctx)
     ok("Templates rendered")
 
-
     pre_deploy_check()
-    
 
-    # bring the stack up
     info("Starting stack (docker compose up -d) …")
     r = subprocess.run(
         ["docker", "compose", "-f", COMPOSE_OUT, "up", "-d", "--remove-orphans"],
@@ -259,7 +347,6 @@ def cmd_deploy(_args):
         sys.exit(1)
     ok("Stack started")
 
-    # poll /healthz through nginx
     nginx_port = ctx["nginx"]["port"]
     url = f"http://localhost:{nginx_port}/healthz"
     info(f"Polling {url} (timeout 60s) …")
@@ -293,24 +380,23 @@ def cmd_promote(args):
 
     header(f"swiftdeploy promote → {target}")
 
-    # patch manifest in-place
     ctx = load_manifest()
     current = ctx["services"]["mode"]
     if current == target:
         warn(f"Already in {target} mode — nothing to do.")
         return
 
+    pre_promote_check(ctx["nginx"]["port"])
+
     info(f"Updating manifest: mode {current} → {target} …")
     ctx["services"]["mode"] = target
     save_manifest(ctx)
     ok("manifest.yaml updated")
 
-    # re-render compose only
     info("Re-rendering docker-compose.yml …")
     render_templates(ctx)
     ok("docker-compose.yml regenerated")
 
-    # restart app service only (not nginx)
     info("Restarting app service …")
     r = subprocess.run(
         ["docker", "compose", "-f", COMPOSE_OUT, "up", "-d", "--no-deps", "--force-recreate", "app"],
@@ -321,7 +407,6 @@ def cmd_promote(args):
         sys.exit(1)
     ok("App container restarted")
 
-    # confirm new mode via /healthz
     nginx_port = ctx["nginx"]["port"]
     url = f"http://localhost:{nginx_port}/healthz"
     info(f"Confirming new mode via {url} …")
@@ -388,7 +473,6 @@ def main():
 
     sub.add_parser("init",     help="Generate nginx.conf + docker-compose.yml from manifest")
     sub.add_parser("validate", help="Run 5 pre-flight checks against the manifest and environment")
-
     sub.add_parser("deploy",   help="Init, start the stack, and wait for health checks")
 
     p_promote = sub.add_parser("promote", help="Switch deployment mode (canary|stable)")
