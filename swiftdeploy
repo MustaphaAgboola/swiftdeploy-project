@@ -13,6 +13,8 @@ import socket
 import json
 import urllib.request
 import urllib.error
+import shutil
+
 
 import yaml
 from jinja2 import Environment, FileSystemLoader
@@ -37,6 +39,54 @@ def fail(msg):  print(f"  {RED}[FAIL]{RESET}  {msg}")
 def info(msg):  print(f"  {CYAN}  ›  {RESET} {msg}")
 def warn(msg):  print(f"  {YELLOW}[WARN]{RESET}  {msg}")
 def header(msg): print(f"\n{BOLD}{msg}{RESET}")
+
+
+disk = shutil.disk_usage("/")
+disk_free_gb = disk.free / (1024 ** 3)   # convert bytes to GB
+
+cpu_load = os.getloadavg()[0]             # 1-minute average
+
+
+def query_opa(package, input_data):
+    """Send input to OPA and return the deny list. Returns None if OPA is unreachable."""
+    url = f"http://localhost:8181/v1/data/{package}"
+    payload = json.dumps({"input": input_data}).encode()
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST"
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            result = json.loads(resp.read())
+            return result.get("result", {}).get("deny", [])
+    except urllib.error.URLError:
+        return None   # OPA unreachable
+
+def pre_deploy_check():
+    header("Pre-deploy policy check")
+    disk = shutil.disk_usage("/")
+    disk_free_gb = round(disk.free / (1024 ** 3), 2)
+    cpu_load = round(os.getloadavg()[0], 2)
+
+    info(f"Disk free: {disk_free_gb}GB  |  CPU load: {cpu_load}")
+
+    denials = query_opa("infrastructure", {
+        "disk_free_gb": disk_free_gb,
+        "cpu_load": cpu_load,
+    })
+
+    if denials is None:
+        warn("OPA unreachable — policy check skipped")
+        return
+
+    if denials:
+        for reason in denials:
+            fail(f"Policy violation: {reason}")
+        sys.exit(1)
+
+    ok("All infrastructure policies passed")
 
 
 # ── manifest loader ────────────────────────────────────────────────────────────
@@ -193,6 +243,10 @@ def cmd_deploy(_args):
     ctx = load_manifest()
     render_templates(ctx)
     ok("Templates rendered")
+
+
+    pre_deploy_check()
+    
 
     # bring the stack up
     info("Starting stack (docker compose up -d) …")
